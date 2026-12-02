@@ -4,8 +4,11 @@ import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
+import android.content.pm.PackageManager
 import android.net.Uri
+import android.os.Build
 import android.os.Bundle
+import android.text.InputType
 import android.view.LayoutInflater
 import android.view.View
 import android.view.ViewGroup
@@ -35,15 +38,50 @@ import org.json.JSONObject
 
 class MainActivity : AppCompatActivity() {
 
-    private var adminConfig = GlobalAdminConfig()
-    private var defaultApps = listOf(
-        DynamicAppItem("fb", "Facebook", "https://m.facebook.com", true, true, 1),
-        DynamicAppItem("ig", "Instagram", "https://www.instagram.com", true, true, 2),
-        DynamicAppItem("gm", "Gmail", "https://mail.google.com", true, false, 3),
-        DynamicAppItem("tg", "Telegram Web", "https://web.telegram.org", true, true, 4)
+    companion object {
+        const val MAX_CLONES_PER_APP = 50
+    }
+
+    data class PhoneCatalogApp(
+        val id: String,
+        val name: String,
+        val url: String,
+        val packageName: String,
+        val showAd: Boolean = true
     )
+
+    data class ClonedInstance(
+        val cloneId: String,
+        val appId: String,
+        val appName: String,
+        val url: String,
+        val cloneNumber: Int,
+        val showAd: Boolean
+    )
+
+    private var adminConfig = GlobalAdminConfig()
+
+    // ফোনে থাকা জনপ্রিয় সব অ্যাপের ক্যাটালগ (ডিটেক্ট করে উপরে দেখাবে)
+    private val phoneCatalog = mutableListOf(
+        PhoneCatalogApp("fb", "Facebook", "https://m.facebook.com", "com.facebook.katana"),
+        PhoneCatalogApp("msg", "Messenger", "https://www.messenger.com", "com.facebook.orca"),
+        PhoneCatalogApp("ig", "Instagram", "https://www.instagram.com", "com.instagram.android"),
+        PhoneCatalogApp("wa", "WhatsApp Web", "https://web.whatsapp.com", "com.whatsapp"),
+        PhoneCatalogApp("tg", "Telegram", "https://web.telegram.org", "org.telegram.messenger"),
+        PhoneCatalogApp("tt", "TikTok", "https://www.tiktok.com", "com.zhiliaoapp.musically"),
+        PhoneCatalogApp("yt", "YouTube", "https://m.youtube.com", "com.google.android.youtube", false),
+        PhoneCatalogApp("gm", "Gmail", "https://mail.google.com", "com.google.android.gm", false),
+        PhoneCatalogApp("x", "X (Twitter)", "https://x.com", "com.twitter.android"),
+        PhoneCatalogApp("li", "LinkedIn", "https://www.linkedin.com", "com.linkedin.android"),
+        PhoneCatalogApp("sc", "Snapchat", "https://web.snapchat.com", "com.snapchat.android"),
+        PhoneCatalogApp("dc", "Discord", "https://discord.com/app", "com.discord"),
+        PhoneCatalogApp("rd", "Reddit", "https://www.reddit.com", "com.reddit.frontpage"),
+        PhoneCatalogApp("pt", "Pinterest", "https://www.pinterest.com", "com.pinterest")
+    )
+
+    private var clonedList = mutableListOf<ClonedInstance>()
     private var offerList = listOf(
-        DynamicOfferItem("off1", "ভিআইপি অফার (ডেমো)", "অ্যাড ফ্রি ও আনলিমিটেড ক্লোন স্লট আনলক করুন।", "https://example.com", "দেখুন", true)
+        DynamicOfferItem("off1", "ভিআইপি অফার (ডেমো)", "অ্যাড ফ্রি ও প্রিমিয়াম ফিচার আনলক করুন।", "https://example.com", "দেখুন", true)
     )
 
     private lateinit var toolbar: MaterialToolbar
@@ -66,9 +104,10 @@ class MainActivity : AppCompatActivity() {
         fabAdd = findViewById(R.id.fabAdd)
 
         recyclerView.layoutManager = LinearLayoutManager(this)
+        loadSavedClones()
         renderList()
 
-        fabAdd.setOnClickListener { showPlusMenu() }
+        fabAdd.setOnClickListener { showPhoneAppsPlusDialog() }
 
         bottomNav.setOnItemSelectedListener { item ->
             when (item.itemId) {
@@ -91,7 +130,6 @@ class MainActivity : AppCompatActivity() {
             connectFirebaseAdmin()
         }
 
-        // ফোনের হোম স্ক্রিনের শর্টকাট থেকে ওপেন হলে সরাসরি ক্লোন প্রোফাইল চালু করা
         handleShortcutIntent(intent)
     }
 
@@ -110,58 +148,167 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
-    private fun getCombinedApps(): List<DynamicAppItem> {
-        return defaultApps + loadCustomApps()
+    private fun isAppInstalled(packageName: String): Boolean {
+        if (packageName.isEmpty()) return false
+        return try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                packageManager.getPackageInfo(packageName, PackageManager.PackageInfoFlags.of(0))
+            } else {
+                @Suppress("DEPRECATION")
+                packageManager.getPackageInfo(packageName, 0)
+            }
+            true
+        } catch (_: Exception) {
+            false
+        }
     }
 
-    private fun loadCustomApps(): List<DynamicAppItem> {
-        val prefs = getSharedPreferences("custom_apps_prefs", Context.MODE_PRIVATE)
-        val jsonStr = prefs.getString("apps_json", "[]") ?: "[]"
-        val list = mutableListOf<DynamicAppItem>()
+    // লোকাল স্টোরেজ থেকে ইউজারের তৈরি করা সব ক্লোন লোড করা
+    private fun loadSavedClones() {
+        val prefs = getSharedPreferences("cloner_storage", Context.MODE_PRIVATE)
+        val jsonStr = prefs.getString("clones_json", null)
+        clonedList.clear()
+        if (jsonStr == null) {
+            // প্রথমবার ওপেন করলে ডিফল্ট ১টি ক্লোন থাকবে
+            clonedList.add(ClonedInstance("fb_clone_1", "fb", "Facebook", "https://m.facebook.com", 1, true))
+            saveClones()
+            return
+        }
         try {
             val arr = JSONArray(jsonStr)
             for (i in 0 until arr.length()) {
-                val obj = arr.getJSONObject(i)
-                list.add(
-                    DynamicAppItem(
-                        id = obj.getString("id"),
-                        name = obj.getString("name"),
-                        url = obj.getString("url"),
-                        isEnabled = true,
-                        showAdOnClick = true,
-                        order = 100L + i
+                val o = arr.getJSONObject(i)
+                clonedList.add(
+                    ClonedInstance(
+                        cloneId = o.getString("cloneId"),
+                        appId = o.getString("appId"),
+                        appName = o.getString("appName"),
+                        url = o.getString("url"),
+                        cloneNumber = o.getInt("cloneNumber"),
+                        showAd = o.optBoolean("showAd", true)
                     )
                 )
             }
         } catch (_: Exception) {}
-        return list
     }
 
-    private fun saveCustomApp(name: String, url: String) {
-        val cleanUrl = if (url.startsWith("http")) url else "https://$url"
-        val prefs = getSharedPreferences("custom_apps_prefs", Context.MODE_PRIVATE)
-        val arr = JSONArray(prefs.getString("apps_json", "[]") ?: "[]")
-        val obj = JSONObject().apply {
-            put("id", "custom_${System.currentTimeMillis()}")
-            put("name", name)
-            put("url", cleanUrl)
+    private fun saveClones() {
+        val arr = JSONArray()
+        for (c in clonedList) {
+            arr.put(JSONObject().apply {
+                put("cloneId", c.cloneId)
+                put("appId", c.appId)
+                put("appName", c.appName)
+                put("url", c.url)
+                put("cloneNumber", c.cloneNumber)
+                put("showAd", c.showAd)
+            })
         }
-        arr.put(obj)
-        prefs.edit().putString("apps_json", arr.toString()).apply()
-        renderList()
+        getSharedPreferences("cloner_storage", Context.MODE_PRIVATE)
+            .edit().putString("clones_json", arr.toString()).apply()
     }
 
-    private fun showPlusMenu() {
+    // নির্দিষ্ট অ্যাপের জন্য ১ থেকে সর্বোচ্চ ৫০টি পর্যন্ত ক্লোন তৈরি করা
+    private fun createClonesForApp(appId: String, appName: String, url: String, showAd: Boolean, countToAdd: Int) {
+        var added = 0
+        for (i in 1..countToAdd) {
+            val usedNumbers = clonedList.filter { it.appId == appId }.map { it.cloneNumber }.toSet()
+            val nextNum = (1..MAX_CLONES_PER_APP).firstOrNull { it !in usedNumbers }
+            if (nextNum == null) {
+                Toast.makeText(this, "$appName সর্বোচ্চ ৫০টি ক্লোন লিমিট পূর্ণ হয়েছে!", Toast.LENGTH_LONG).show()
+                break
+            }
+            val newClone = ClonedInstance(
+                cloneId = "${appId}_clone_${nextNum}",
+                appId = appId,
+                appName = appName,
+                url = url,
+                cloneNumber = nextNum,
+                showAd = showAd
+            )
+            clonedList.add(newClone)
+            added++
+        }
+        if (added > 0) {
+            saveClones()
+            renderList()
+            val totalNow = clonedList.count { it.appId == appId }
+            Toast.makeText(this, "$appName-এর $added টি নতুন ক্লোন তৈরি হয়েছে! (মোট: $totalNow/৫০)", Toast.LENGTH_SHORT).show()
+        }
+    }
+
+    // প্লাস (+) বাটনে চাপ দিলে ফোনে থাকা অ্যাপগুলো দেখাবে
+    private fun showPhoneAppsPlusDialog() {
+        val sortedCatalog = phoneCatalog.sortedByDescending { isAppInstalled(it.packageName) }
+
+        val labels = mutableListOf("🌐 কাস্টম অ্যাপ / ওয়েবসাইট যোগ করুন")
+        for (app in sortedCatalog) {
+            val installedTag = if (isAppInstalled(app.packageName)) "✅ ফোনে আছে" else "🌐 ওয়েব"
+            val currentCount = clonedList.count { it.appId == app.id }
+            labels.add("${app.name}  [$installedTag • $currentCount/৫০]")
+        }
+
+        AlertDialog.Builder(this)
+            .setTitle("অ্যাপ বেছে নিন (প্রতিটি সর্বোচ্চ ৫০টি ক্লোন)")
+            .setItems(labels.toTypedArray()) { _, idx ->
+                if (idx == 0) {
+                    showAddCustomAppDialog()
+                } else {
+                    val chosen = sortedCatalog[idx - 1]
+                    showCloneCountDialog(chosen.id, chosen.name, chosen.url, chosen.showAd)
+                }
+            }
+            .setNegativeButton("বন্ধ করুন", null)
+            .show()
+    }
+
+    // ইউজার কয়টি ক্লোন করতে চায় (১টি, ২টি, ৫টি বা ৫০ পর্যন্ত ইচ্ছামতো)
+    private fun showCloneCountDialog(appId: String, appName: String, url: String, showAd: Boolean) {
+        val currentCount = clonedList.count { it.appId == appId }
+        val remaining = MAX_CLONES_PER_APP - currentCount
+        if (remaining <= 0) {
+            Toast.makeText(this, "$appName ইতিমধ্যেই ৫০টি ক্লোন করা হয়ে গেছে!", Toast.LENGTH_LONG).show()
+            return
+        }
+
         val options = arrayOf(
-            "➕ নতুন অ্যাপ / ওয়েবসাইট যোগ করুন",
-            "📱 যেকোনো অ্যাপ ফোনের স্ক্রিনে নিন (Shortcut)"
+            "১টি ক্লোন করুন",
+            "২টি ক্লোন করুন",
+            "৫টি ক্লোন করুন",
+            "১০টি ক্লোন করুন",
+            "ইচ্ছামতো সংখ্যা লিখুন (বাকি আছে: $remaining টি)"
         )
         AlertDialog.Builder(this)
-            .setTitle("প্লাস মেনু")
+            .setTitle("$appName ক্লোন ($currentCount/৫০)")
             .setItems(options) { _, which ->
-                if (which == 0) showAddCustomAppDialog()
-                else showShortcutAppPicker()
+                when (which) {
+                    0 -> createClonesForApp(appId, appName, url, showAd, 1)
+                    1 -> createClonesForApp(appId, appName, url, showAd, 2)
+                    2 -> createClonesForApp(appId, appName, url, showAd, 5)
+                    3 -> createClonesForApp(appId, appName, url, showAd, 10)
+                    4 -> askCustomCloneNumber(appId, appName, url, showAd, remaining)
+                }
             }
+            .show()
+    }
+
+    private fun askCustomCloneNumber(appId: String, appName: String, url: String, showAd: Boolean, remaining: Int) {
+        val et = EditText(this).apply {
+            inputType = InputType.TYPE_CLASS_NUMBER
+            hint = "১ থেকে $remaining এর মধ্যে লিখুন"
+        }
+        AlertDialog.Builder(this)
+            .setTitle("$appName - কয়টি ক্লোন করবেন?")
+            .setView(et)
+            .setPositiveButton("ক্লোন করুন") { _, _ ->
+                val num = et.text.toString().toIntOrNull() ?: 0
+                if (num in 1..remaining) {
+                    createClonesForApp(appId, appName, url, showAd, num)
+                } else {
+                    Toast.makeText(this, "সর্বোচ্চ $remaining টি পর্যন্ত সংখ্যা দিন!", Toast.LENGTH_SHORT).show()
+                }
+            }
+            .setNegativeButton("বাতিল", null)
             .show()
     }
 
@@ -185,12 +332,13 @@ class MainActivity : AppCompatActivity() {
 
         AlertDialog.Builder(this)
             .setView(view)
-            .setPositiveButton("যোগ করুন") { _, _ ->
+            .setPositiveButton("যোগ ও ক্লোন করুন") { _, _ ->
                 val name = etName.text.toString().trim()
-                val url = etUrl.text.toString().trim()
-                if (name.isNotEmpty() && url.isNotEmpty()) {
-                    saveCustomApp(name, url)
-                    Toast.makeText(this, "$name লিস্টে যোগ হয়েছে!", Toast.LENGTH_SHORT).show()
+                val rawUrl = etUrl.text.toString().trim()
+                if (name.isNotEmpty() && rawUrl.isNotEmpty()) {
+                    val cleanUrl = if (rawUrl.startsWith("http")) rawUrl else "https://$rawUrl"
+                    val customId = "custom_${name.lowercase().replace(" ", "_")}"
+                    createClonesForApp(customId, name, cleanUrl, true, 1)
                 } else {
                     Toast.makeText(this, "নাম এবং লিংক লিখুন", Toast.LENGTH_SHORT).show()
                 }
@@ -199,25 +347,29 @@ class MainActivity : AppCompatActivity() {
             .show()
     }
 
-    private fun showShortcutAppPicker() {
-        val apps = getCombinedApps()
-        val names = apps.map { it.name }.toTypedArray()
+    // ক্লোন করা অ্যাপের ওপর চাপ দিলে অপশন দেখাবে (ওপেন, কপি, হোম স্ক্রিন, ডিলিট)
+    private fun showCloneActionMenu(clone: ClonedInstance) {
+        val total = clonedList.count { it.appId == clone.appId }
+        val options = arrayOf(
+            "🚀 ওপেন করুন",
+            "📋 কপি করুন (আরেকটি ক্লোন বানান • $total/৫০)",
+            "📱 ফোনের হোম স্ক্রিনে শর্টকাট নিন",
+            "🗑️ এই ক্লোনটি ডিলিট করুন"
+        )
         AlertDialog.Builder(this)
-            .setTitle("কোন অ্যাপটি ফোনের স্ক্রিনে নিবেন?")
-            .setItems(names) { _, idx ->
-                val selectedApp = apps[idx]
-                val slots = arrayOf("অ্যাকাউন্ট ১", "অ্যাকাউন্ট ২", "অ্যাকাউন্ট ৩")
-                AlertDialog.Builder(this)
-                    .setTitle("${selectedApp.name} - কোন প্রোফাইল?")
-                    .setItems(slots) { _, slotIdx ->
-                        pinShortcutToHomeScreen(
-                            profileId = "${selectedApp.id}_slot_${slotIdx + 1}",
-                            label = "${selectedApp.name} (${slotIdx + 1})",
-                            url = selectedApp.url,
-                            showAd = selectedApp.showAdOnClick
-                        )
+            .setTitle("${clone.appName} #${clone.cloneNumber}")
+            .setItems(options) { _, which ->
+                when (which) {
+                    0 -> launchCloneActivity(clone.cloneId, "${clone.appName} #${clone.cloneNumber}", clone.url, clone.showAd)
+                    1 -> createClonesForApp(clone.appId, clone.appName, clone.url, clone.showAd, 1)
+                    2 -> pinShortcutToHomeScreen(clone.cloneId, "${clone.appName} #${clone.cloneNumber}", clone.url, clone.showAd)
+                    3 -> {
+                        clonedList.remove(clone)
+                        saveClones()
+                        renderList()
+                        Toast.makeText(this, "${clone.appName} #${clone.cloneNumber} ডিলিট হয়েছে", Toast.LENGTH_SHORT).show()
                     }
-                    .show()
+                }
             }
             .show()
     }
@@ -239,7 +391,7 @@ class MainActivity : AppCompatActivity() {
                 .setIntent(shortcutIntent)
                 .build()
             ShortcutManagerCompat.requestPinShortcut(this, shortcut, null)
-            Toast.makeText(this, "ফোনের হোম স্ক্রিনে '$label' শর্টকাট পাঠানো হয়েছে!", Toast.LENGTH_LONG).show()
+            Toast.makeText(this, "ফোনের হোম স্ক্রিনে '$label' পাঠানো হয়েছে!", Toast.LENGTH_LONG).show()
         } else {
             Toast.makeText(this, "আপনার ফোনের লঞ্চার শর্টকাট সাপোর্ট করছে না", Toast.LENGTH_SHORT).show()
         }
@@ -256,11 +408,13 @@ class MainActivity : AppCompatActivity() {
             }
         }
         db.collection("dynamic_apps").addSnapshotListener { snaps, _ ->
-            val remoteApps = snaps?.toObjects(DynamicAppItem::class.java)
-                ?.filter { it.isEnabled }?.sortedBy { it.order }
+            val remoteApps = snaps?.toObjects(DynamicAppItem::class.java)?.filter { it.isEnabled }
             if (!remoteApps.isNullOrEmpty()) {
-                defaultApps = remoteApps
-                if (currentTab == R.id.nav_apps) renderList()
+                for (r in remoteApps) {
+                    if (phoneCatalog.none { it.id == r.id }) {
+                        phoneCatalog.add(0, PhoneCatalogApp(r.id, r.name, r.url, "", r.showAdOnClick))
+                    }
+                }
             }
         }
         db.collection("dynamic_offers").addSnapshotListener { snaps, _ ->
@@ -274,55 +428,35 @@ class MainActivity : AppCompatActivity() {
 
     private fun renderList() {
         if (currentTab == R.id.nav_apps) {
-            val allApps = getCombinedApps()
-            recyclerView.adapter = SimpleCardAdapter(
-                items = allApps.map { CardData(it.name, "একাধিক অ্যাকাউন্ট ক্লোন করুন", "ওপেন", it) }
-            ) { data ->
-                showProfileSelector(data.payload as DynamicAppItem)
-            }
-        } else {
-            recyclerView.adapter = SimpleCardAdapter(
-                items = offerList.map { CardData(it.title, it.description, it.buttonText, it) }
-            ) { data ->
-                val offer = data.payload as DynamicOfferItem
-                startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(offer.actionUrl)))
-            }
-        }
-    }
-
-    private fun showProfileSelector(app: DynamicAppItem) {
-        val options = arrayOf(
-            "অ্যাকাউন্ট ১ (Clone 1)",
-            "অ্যাকাউন্ট ২ (Clone 2)",
-            "অ্যাকাউন্ট ৩ (Clone 3)",
-            "📱 ফোনের স্ক্রিনে শর্টকাট নিন (Home Screen)"
-        )
-        AlertDialog.Builder(this)
-            .setTitle("${app.name} - প্রোফাইল বেছে নিন")
-            .setItems(options) { _, which ->
-                if (which < 3) {
-                    launchCloneActivity(
-                        profileId = "${app.id}_slot_${which + 1}",
-                        label = "${app.name} (${options[which]})",
-                        url = app.url,
-                        showAd = app.showAdOnClick
-                    )
-                } else {
-                    val slots = arrayOf("অ্যাকাউন্ট ১", "অ্যাকাউন্ট ২", "অ্যাকাউন্ট ৩")
-                    AlertDialog.Builder(this)
-                        .setTitle("কোন প্রোফাইল ফোনের স্ক্রিনে নিবেন?")
-                        .setItems(slots) { _, slotIdx ->
-                            pinShortcutToHomeScreen(
-                                profileId = "${app.id}_slot_${slotIdx + 1}",
-                                label = "${app.name} (${slotIdx + 1})",
-                                url = app.url,
-                                showAd = app.showAdOnClick
-                            )
-                        }
-                        .show()
+            recyclerView.adapter = CloneCardAdapter(
+                items = clonedList.map { c ->
+                    val count = clonedList.count { it.appId == c.appId }
+                    CardData("${c.appName} #${c.cloneNumber}", "মোট ক্লোন: $count / ৫০ • কপিতে চাপলে নতুন হবে", "ওপেন", true, c)
+                },
+                onCardClick = { data -> showCloneActionMenu(data.payload as ClonedInstance) },
+                onCopyClick = { data ->
+                    val c = data.payload as ClonedInstance
+                    createClonesForApp(c.appId, c.appName, c.url, c.showAd, 1)
+                },
+                onOpenClick = { data ->
+                    val c = data.payload as ClonedInstance
+                    launchCloneActivity(c.cloneId, "${c.appName} #${c.cloneNumber}", c.url, c.showAd)
                 }
-            }
-            .show()
+            )
+        } else {
+            recyclerView.adapter = CloneCardAdapter(
+                items = offerList.map { CardData(it.title, it.description, it.buttonText, false, it) },
+                onCardClick = { data ->
+                    val offer = data.payload as DynamicOfferItem
+                    startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(offer.actionUrl)))
+                },
+                onCopyClick = {},
+                onOpenClick = { data ->
+                    val offer = data.payload as DynamicOfferItem
+                    startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(offer.actionUrl)))
+                }
+            )
+        }
     }
 
     private fun launchCloneActivity(profileId: String, label: String, url: String, showAd: Boolean) {
@@ -357,18 +491,21 @@ class MainActivity : AppCompatActivity() {
         AlertDialog.Builder(this).setView(view).setPositiveButton("বন্ধ করুন", null).show()
     }
 
-    data class CardData(val title: String, val subtitle: String, val btnText: String, val payload: Any)
+    data class CardData(val title: String, val subtitle: String, val openText: String, val showCopy: Boolean, val payload: Any)
 
-    class SimpleCardAdapter(
+    class CloneCardAdapter(
         private val items: List<CardData>,
-        private val onClick: (CardData) -> Unit
-    ) : RecyclerView.Adapter<SimpleCardAdapter.VH>() {
+        private val onCardClick: (CardData) -> Unit,
+        private val onCopyClick: (CardData) -> Unit,
+        private val onOpenClick: (CardData) -> Unit
+    ) : RecyclerView.Adapter<CloneCardAdapter.VH>() {
 
         class VH(v: View) : RecyclerView.ViewHolder(v) {
             val badge: TextView = v.findViewById(R.id.tvIconBadge)
             val title: TextView = v.findViewById(R.id.tvTitle)
             val subtitle: TextView = v.findViewById(R.id.tvSubtitle)
-            val btn: Button = v.findViewById(R.id.btnAction)
+            val btnCopy: Button = v.findViewById(R.id.btnCopyClone)
+            val btnOpen: Button = v.findViewById(R.id.btnOpenClone)
         }
 
         override fun onCreateViewHolder(parent: ViewGroup, viewType: Int): VH {
@@ -381,9 +518,12 @@ class MainActivity : AppCompatActivity() {
             holder.badge.text = item.title.firstOrNull()?.uppercase() ?: "A"
             holder.title.text = item.title
             holder.subtitle.text = item.subtitle
-            holder.btn.text = item.btnText
-            holder.btn.setOnClickListener { onClick(item) }
-            holder.itemView.setOnClickListener { onClick(item) }
+            holder.btnOpen.text = item.openText
+            holder.btnCopy.visibility = if (item.showCopy) View.VISIBLE else View.GONE
+
+            holder.itemView.setOnClickListener { onCardClick(item) }
+            holder.btnCopy.setOnClickListener { onCopyClick(item) }
+            holder.btnOpen.setOnClickListener { onOpenClick(item) }
         }
 
         override fun getItemCount() = items.size

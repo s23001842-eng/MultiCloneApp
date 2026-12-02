@@ -4,6 +4,25 @@
     <uses-permission android:name="android.permission.INTERNET" />
     <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
 
+    <!-- প্লে-স্টোর পলিসি মেনে ফোনে ইন্সটল থাকা জনপ্রিয় অ্যাপগুলো ডিটেক্ট করার তালিকা -->
+    <queries>
+        <package android:name="com.facebook.katana" />
+        <package android:name="com.facebook.orca" />
+        <package android:name="com.instagram.android" />
+        <package android:name="com.whatsapp" />
+        <package android:name="org.telegram.messenger" />
+        <package android:name="com.zhiliaoapp.musically" />
+        <package android:name="com.ss.android.ugc.trill" />
+        <package android:name="com.google.android.youtube" />
+        <package android:name="com.google.android.gm" />
+        <package android:name="com.twitter.android" />
+        <package android:name="com.linkedin.android" />
+        <package android:name="com.snapchat.android" />
+        <package android:name="com.discord" />
+        <package android:name="com.reddit.frontpage" />
+        <package android:name="com.pinterest" />
+    </queries>
+
     <application
         android:allowBackup="false"
         android:label="Multi Clone Pro"
@@ -11,7 +30,6 @@
         android:theme="@style/Theme.MultiClone"
         android:usesCleartextTraffic="true">
 
-        <!-- AdMob Official Test App ID (প্লে-স্টোরে দেওয়ার আগে আপনার আসল ID বসাবেন) -->
         <meta-data
             android:name="com.google.android.gms.ads.APPLICATION_ID"
             android:value="ca-app-pub-3940256099942544~3347511713" />
