@@ -15,6 +15,9 @@ import android.widget.TextView
 import android.widget.Toast
 import androidx.appcompat.app.AlertDialog
 import androidx.appcompat.app.AppCompatActivity
+import androidx.core.content.pm.ShortcutInfoCompat
+import androidx.core.content.pm.ShortcutManagerCompat
+import androidx.core.graphics.drawable.IconCompat
 import androidx.recyclerview.widget.LinearLayoutManager
 import androidx.recyclerview.widget.RecyclerView
 import com.example.multiclone.models.DynamicAppItem
@@ -24,13 +27,16 @@ import com.example.multiclone.utils.TotpHelper
 import com.google.android.material.appbar.MaterialToolbar
 import com.google.android.material.bottomnavigation.BottomNavigationView
 import com.google.android.material.card.MaterialCardView
+import com.google.android.material.floatingactionbutton.FloatingActionButton
 import com.google.firebase.FirebaseApp
 import com.google.firebase.firestore.FirebaseFirestore
+import org.json.JSONArray
+import org.json.JSONObject
 
 class MainActivity : AppCompatActivity() {
 
     private var adminConfig = GlobalAdminConfig()
-    private var appList = listOf(
+    private var defaultApps = listOf(
         DynamicAppItem("fb", "Facebook", "https://m.facebook.com", true, true, 1),
         DynamicAppItem("ig", "Instagram", "https://www.instagram.com", true, true, 2),
         DynamicAppItem("gm", "Gmail", "https://mail.google.com", true, false, 3),
@@ -45,6 +51,7 @@ class MainActivity : AppCompatActivity() {
     private lateinit var tvNotice: TextView
     private lateinit var recyclerView: RecyclerView
     private lateinit var bottomNav: BottomNavigationView
+    private lateinit var fabAdd: FloatingActionButton
     private var currentTab = R.id.nav_apps
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -56,14 +63,18 @@ class MainActivity : AppCompatActivity() {
         tvNotice = findViewById(R.id.tvNotice)
         recyclerView = findViewById(R.id.recyclerView)
         bottomNav = findViewById(R.id.bottomNav)
+        fabAdd = findViewById(R.id.fabAdd)
 
         recyclerView.layoutManager = LinearLayoutManager(this)
         renderList()
+
+        fabAdd.setOnClickListener { showPlusMenu() }
 
         bottomNav.setOnItemSelectedListener { item ->
             when (item.itemId) {
                 R.id.nav_apps, R.id.nav_offers -> {
                     currentTab = item.itemId
+                    fabAdd.visibility = if (currentTab == R.id.nav_apps) View.VISIBLE else View.GONE
                     renderList()
                     true
                 }
@@ -76,9 +87,161 @@ class MainActivity : AppCompatActivity() {
             }
         }
 
-        // Firebase কনফিগার করা থাকলে রিয়েল-টাইম অ্যাডমিন কন্ট্রোল চালু হবে
         if (FirebaseApp.getApps(this).isNotEmpty()) {
             connectFirebaseAdmin()
+        }
+
+        // ফোনের হোম স্ক্রিনের শর্টকাট থেকে ওপেন হলে সরাসরি ক্লোন প্রোফাইল চালু করা
+        handleShortcutIntent(intent)
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        handleShortcutIntent(intent)
+    }
+
+    private fun handleShortcutIntent(intent: Intent?) {
+        if (intent?.getBooleanExtra("FROM_SHORTCUT", false) == true) {
+            val profileId = intent.getStringExtra("PROFILE_ID") ?: return
+            val label = intent.getStringExtra("PROFILE_LABEL") ?: "Cloned App"
+            val url = intent.getStringExtra("TARGET_URL") ?: return
+            val showAd = intent.getBooleanExtra("SHOW_AD", true)
+            launchCloneActivity(profileId, label, url, showAd)
+        }
+    }
+
+    private fun getCombinedApps(): List<DynamicAppItem> {
+        return defaultApps + loadCustomApps()
+    }
+
+    private fun loadCustomApps(): List<DynamicAppItem> {
+        val prefs = getSharedPreferences("custom_apps_prefs", Context.MODE_PRIVATE)
+        val jsonStr = prefs.getString("apps_json", "[]") ?: "[]"
+        val list = mutableListOf<DynamicAppItem>()
+        try {
+            val arr = JSONArray(jsonStr)
+            for (i in 0 until arr.length()) {
+                val obj = arr.getJSONObject(i)
+                list.add(
+                    DynamicAppItem(
+                        id = obj.getString("id"),
+                        name = obj.getString("name"),
+                        url = obj.getString("url"),
+                        isEnabled = true,
+                        showAdOnClick = true,
+                        order = 100L + i
+                    )
+                )
+            }
+        } catch (_: Exception) {}
+        return list
+    }
+
+    private fun saveCustomApp(name: String, url: String) {
+        val cleanUrl = if (url.startsWith("http")) url else "https://$url"
+        val prefs = getSharedPreferences("custom_apps_prefs", Context.MODE_PRIVATE)
+        val arr = JSONArray(prefs.getString("apps_json", "[]") ?: "[]")
+        val obj = JSONObject().apply {
+            put("id", "custom_${System.currentTimeMillis()}")
+            put("name", name)
+            put("url", cleanUrl)
+        }
+        arr.put(obj)
+        prefs.edit().putString("apps_json", arr.toString()).apply()
+        renderList()
+    }
+
+    private fun showPlusMenu() {
+        val options = arrayOf(
+            "➕ নতুন অ্যাপ / ওয়েবসাইট যোগ করুন",
+            "📱 যেকোনো অ্যাপ ফোনের স্ক্রিনে নিন (Shortcut)"
+        )
+        AlertDialog.Builder(this)
+            .setTitle("প্লাস মেনু")
+            .setItems(options) { _, which ->
+                if (which == 0) showAddCustomAppDialog()
+                else showShortcutAppPicker()
+            }
+            .show()
+    }
+
+    private fun showAddCustomAppDialog() {
+        val view = LayoutInflater.from(this).inflate(R.layout.dialog_add_app, null)
+        val etName = view.findViewById<EditText>(R.id.etCustomName)
+        val etUrl = view.findViewById<EditText>(R.id.etCustomUrl)
+
+        view.findViewById<Button>(R.id.btnPresetTikTok).setOnClickListener {
+            etName.setText("TikTok")
+            etUrl.setText("https://www.tiktok.com")
+        }
+        view.findViewById<Button>(R.id.btnPresetX).setOnClickListener {
+            etName.setText("X (Twitter)")
+            etUrl.setText("https://x.com")
+        }
+        view.findViewById<Button>(R.id.btnPresetWA).setOnClickListener {
+            etName.setText("YouTube")
+            etUrl.setText("https://m.youtube.com")
+        }
+
+        AlertDialog.Builder(this)
+            .setView(view)
+            .setPositiveButton("যোগ করুন") { _, _ ->
+                val name = etName.text.toString().trim()
+                val url = etUrl.text.toString().trim()
+                if (name.isNotEmpty() && url.isNotEmpty()) {
+                    saveCustomApp(name, url)
+                    Toast.makeText(this, "$name লিস্টে যোগ হয়েছে!", Toast.LENGTH_SHORT).show()
+                } else {
+                    Toast.makeText(this, "নাম এবং লিংক লিখুন", Toast.LENGTH_SHORT).show()
+                }
+            }
+            .setNegativeButton("বাতিল", null)
+            .show()
+    }
+
+    private fun showShortcutAppPicker() {
+        val apps = getCombinedApps()
+        val names = apps.map { it.name }.toTypedArray()
+        AlertDialog.Builder(this)
+            .setTitle("কোন অ্যাপটি ফোনের স্ক্রিনে নিবেন?")
+            .setItems(names) { _, idx ->
+                val selectedApp = apps[idx]
+                val slots = arrayOf("অ্যাকাউন্ট ১", "অ্যাকাউন্ট ২", "অ্যাকাউন্ট ৩")
+                AlertDialog.Builder(this)
+                    .setTitle("${selectedApp.name} - কোন প্রোফাইল?")
+                    .setItems(slots) { _, slotIdx ->
+                        pinShortcutToHomeScreen(
+                            profileId = "${selectedApp.id}_slot_${slotIdx + 1}",
+                            label = "${selectedApp.name} (${slotIdx + 1})",
+                            url = selectedApp.url,
+                            showAd = selectedApp.showAdOnClick
+                        )
+                    }
+                    .show()
+            }
+            .show()
+    }
+
+    private fun pinShortcutToHomeScreen(profileId: String, label: String, url: String, showAd: Boolean) {
+        if (ShortcutManagerCompat.isRequestPinShortcutSupported(this)) {
+            val shortcutIntent = Intent(this, MainActivity::class.java).apply {
+                action = Intent.ACTION_VIEW
+                putExtra("FROM_SHORTCUT", true)
+                putExtra("PROFILE_ID", profileId)
+                putExtra("PROFILE_LABEL", label)
+                putExtra("TARGET_URL", url)
+                putExtra("SHOW_AD", showAd)
+            }
+            val shortcut = ShortcutInfoCompat.Builder(this, "sc_$profileId")
+                .setShortLabel(label)
+                .setLongLabel(label)
+                .setIcon(IconCompat.createWithResource(this, android.R.drawable.sym_def_app_icon))
+                .setIntent(shortcutIntent)
+                .build()
+            ShortcutManagerCompat.requestPinShortcut(this, shortcut, null)
+            Toast.makeText(this, "ফোনের হোম স্ক্রিনে '$label' শর্টকাট পাঠানো হয়েছে!", Toast.LENGTH_LONG).show()
+        } else {
+            Toast.makeText(this, "আপনার ফোনের লঞ্চার শর্টকাট সাপোর্ট করছে না", Toast.LENGTH_SHORT).show()
         }
     }
 
@@ -92,16 +255,14 @@ class MainActivity : AppCompatActivity() {
                 tvNotice.text = it.noticeBannerText
             }
         }
-
         db.collection("dynamic_apps").addSnapshotListener { snaps, _ ->
             val remoteApps = snaps?.toObjects(DynamicAppItem::class.java)
                 ?.filter { it.isEnabled }?.sortedBy { it.order }
             if (!remoteApps.isNullOrEmpty()) {
-                appList = remoteApps
+                defaultApps = remoteApps
                 if (currentTab == R.id.nav_apps) renderList()
             }
         }
-
         db.collection("dynamic_offers").addSnapshotListener { snaps, _ ->
             val remoteOffers = snaps?.toObjects(DynamicOfferItem::class.java)?.filter { it.isEnabled }
             if (!remoteOffers.isNullOrEmpty()) {
@@ -113,11 +274,11 @@ class MainActivity : AppCompatActivity() {
 
     private fun renderList() {
         if (currentTab == R.id.nav_apps) {
+            val allApps = getCombinedApps()
             recyclerView.adapter = SimpleCardAdapter(
-                items = appList.map { CardData(it.name, "একাধিক অ্যাকাউন্ট ক্লোন করুন", "ওপেন", it) }
+                items = allApps.map { CardData(it.name, "একাধিক অ্যাকাউন্ট ক্লোন করুন", "ওপেন", it) }
             ) { data ->
-                val app = data.payload as DynamicAppItem
-                showProfileSelector(app)
+                showProfileSelector(data.payload as DynamicAppItem)
             }
         } else {
             recyclerView.adapter = SimpleCardAdapter(
@@ -130,22 +291,51 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun showProfileSelector(app: DynamicAppItem) {
-        val profiles = arrayOf("অ্যাকাউন্ট ১ (Clone 1)", "অ্যাকাউন্ট ২ (Clone 2)", "অ্যাকাউন্ট ৩ (Clone 3)")
+        val options = arrayOf(
+            "অ্যাকাউন্ট ১ (Clone 1)",
+            "অ্যাকাউন্ট ২ (Clone 2)",
+            "অ্যাকাউন্ট ৩ (Clone 3)",
+            "📱 ফোনের স্ক্রিনে শর্টকাট নিন (Home Screen)"
+        )
         AlertDialog.Builder(this)
             .setTitle("${app.name} - প্রোফাইল বেছে নিন")
-            .setItems(profiles) { _, which ->
-                val intent = Intent(this, CloneWebActivity::class.java).apply {
-                    putExtra("PROFILE_ID", "${app.id}_slot_${which + 1}")
-                    putExtra("PROFILE_LABEL", "${app.name} (${profiles[which]})")
-                    putExtra("TARGET_URL", app.url)
-                    putExtra("SHOW_AD", adminConfig.adsEnabled && adminConfig.showAdBeforeAppOpen && app.showAdOnClick)
-                    putExtra("ENABLE_COOKIE_TOOL", adminConfig.enableCookieTool)
-                    putExtra("ENABLE_2FA_TOOL", adminConfig.enable2FATool)
-                    putExtra("AD_UNIT_ID", adminConfig.admobInterstitialId)
+            .setItems(options) { _, which ->
+                if (which < 3) {
+                    launchCloneActivity(
+                        profileId = "${app.id}_slot_${which + 1}",
+                        label = "${app.name} (${options[which]})",
+                        url = app.url,
+                        showAd = app.showAdOnClick
+                    )
+                } else {
+                    val slots = arrayOf("অ্যাকাউন্ট ১", "অ্যাকাউন্ট ২", "অ্যাকাউন্ট ৩")
+                    AlertDialog.Builder(this)
+                        .setTitle("কোন প্রোফাইল ফোনের স্ক্রিনে নিবেন?")
+                        .setItems(slots) { _, slotIdx ->
+                            pinShortcutToHomeScreen(
+                                profileId = "${app.id}_slot_${slotIdx + 1}",
+                                label = "${app.name} (${slotIdx + 1})",
+                                url = app.url,
+                                showAd = app.showAdOnClick
+                            )
+                        }
+                        .show()
                 }
-                startActivity(intent)
             }
             .show()
+    }
+
+    private fun launchCloneActivity(profileId: String, label: String, url: String, showAd: Boolean) {
+        val intent = Intent(this, CloneWebActivity::class.java).apply {
+            putExtra("PROFILE_ID", profileId)
+            putExtra("PROFILE_LABEL", label)
+            putExtra("TARGET_URL", url)
+            putExtra("SHOW_AD", adminConfig.adsEnabled && adminConfig.showAdBeforeAppOpen && showAd)
+            putExtra("ENABLE_COOKIE_TOOL", adminConfig.enableCookieTool)
+            putExtra("ENABLE_2FA_TOOL", adminConfig.enable2FATool)
+            putExtra("AD_UNIT_ID", adminConfig.admobInterstitialId)
+        }
+        startActivity(intent)
     }
 
     private fun show2faDialog() {
